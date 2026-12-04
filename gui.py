@@ -54,6 +54,30 @@ def _is_newer(latest, current):
     return a > b
 
 
+def _mirror_urls(url):
+    """更新地址的备用地址：如果主地址是 raw.githubusercontent.com，
+    再试 jsDelivr 的镜像，国内一般能打开"""
+    urls = [url]
+    try:
+        parts = urllib.parse.urlparse(url)
+        if parts.netloc == "raw.githubusercontent.com":
+            _, owner, repo, branch, *path = parts.path.split("/")
+            mirror = (f"https://cdn.jsdelivr.net/gh/{owner}/{repo}"
+                      f"@{branch}/{'/'.join(path)}")
+            urls.append(mirror)
+    except Exception:
+        pass
+    return urls
+
+
+def _download_mirror_urls(url):
+    """下载地址的备用地址：主地址失败时再试镜像站"""
+    urls = [url]
+    if url.startswith("https://github.com/"):
+        urls.append("https://mirror.ghproxy.com/" + url)
+    return urls
+
+
 """检查更新的后台线程：联网取更新地址的 JSON，不卡界面"""
 class UpdateCheckWorker(QThread):
     result = pyqtSignal(dict)
@@ -62,17 +86,23 @@ class UpdateCheckWorker(QThread):
     def __init__(self, url):
         super().__init__()
         self.url = url
+        self.used_url = url
 
     def run(self):
-        try:
-            req = urllib.request.Request(
-                self.url, headers={"User-Agent": f"Mange/{VERSION}"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            self.result.emit(data)
-        except Exception as e:
-            self.error.emit(str(e))
+        last_error = ""
+        for url in _mirror_urls(self.url):
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": f"Mange/{VERSION}"}
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.used_url = url
+                self.result.emit(data)
+                return
+            except Exception as e:
+                last_error = str(e)
+        self.error.emit(last_error)
 
 
 """下载更新的后台线程：带进度"""
@@ -84,6 +114,7 @@ class UpdateDownloadWorker(QThread):
     def __init__(self, url):
         super().__init__()
         self.url = url
+        self.used_url = url
 
     def run(self):
         try:
@@ -96,9 +127,17 @@ class UpdateDownloadWorker(QThread):
                 if total_size > 0:
                     self.progress.emit(int(block_num * block_size * 100 / total_size))
 
-            urllib.request.urlretrieve(self.url, path, reporthook=_hook)
-            self.progress.emit(100)
-            self.finished.emit(path)
+            last_error = ""
+            for url in _download_mirror_urls(self.url):
+                try:
+                    urllib.request.urlretrieve(url, path, reporthook=_hook)
+                    self.used_url = url
+                    self.progress.emit(100)
+                    self.finished.emit(path)
+                    return
+                except Exception as e:
+                    last_error = str(e)
+            self.error.emit(last_error)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -294,6 +333,8 @@ class MainGui(QMainWindow):
     # 检查到结果：比对版本号
     def _on_check_result(self, data):
         self.check_btn.setEnabled(True)
+        if getattr(self.check_worker, "used_url", UPDATE_URL) != UPDATE_URL:
+            self.log(f"主更新地址打不开，已改用备用地址：{self.check_worker.used_url}")
         latest = str(data.get("version", "")).strip()
         if not latest:
             msg = "更新地址返回的数据里没有 version 字段"
@@ -344,6 +385,9 @@ class MainGui(QMainWindow):
     # 下载完成
     def _on_download_finished(self, path):
         self.update_progress.setVisible(False)
+        if getattr(self.download_worker, "used_url", "") and \
+                self.download_worker.used_url != self.latest_info.get("download_url"):
+            self.log(f"主下载地址打不开，已改用备用地址下载")
         msg = f"下载完成：{path}"
         self.update_status_label.setText(msg + "，请关闭程序后手动替换运行")
         self.log(msg)
